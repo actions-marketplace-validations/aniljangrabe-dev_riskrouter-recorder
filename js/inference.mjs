@@ -57,8 +57,8 @@ function fileDigest(file) {
 
 /**
  * The model digest (frozen): SHA-256 of UTF-8 of
- *   "riskrouter-inference-model|1\n" followed, for each weight file sorted by its
- *   name, by "<sha256 of the file> <name>\n"
+ *   "riskrouter-inference-model|1\n" followed, for each weight file sorted by the
+ *   UTF-8 bytes of its name, by "<sha256 of the file> <name>\n"
  * where the name is the file's path relative to `root` with "/" separators.
  * Computed once per model version; the order the files are given in does not matter.
  */
@@ -70,7 +70,7 @@ export function modelDigest(files, root = null) {
     if (!name || name.startsWith('..')) throw new Error(`${f} is not under ${base}`);
     if (/[\n\r]/.test(name)) throw new Error('a file name may not hold a line break');
     return [name, `${fileDigest(f)} ${name}\n`];
-  }).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  }).sort((a, b) => Buffer.compare(Buffer.from(a[0], 'utf8'), Buffer.from(b[0], 'utf8')));
   return sha256(Buffer.from(`${MODEL_FORMAT}\n` + lines.map((l) => l[1]).join(''), 'utf8'));
 }
 
