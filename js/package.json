@@ -13,7 +13,8 @@
     "./seal-release": "./seal-release.mjs",
     "./folderseal": "./folderseal.mjs",
     "./dbseal": "./dbseal.mjs",
-    "./inspector": "./inspector.mjs"
+    "./inspector": "./inspector.mjs",
+    "./inference": "./inference.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -22,7 +23,8 @@
     "riskrouter-seal-release": "seal-release.mjs",
     "riskrouter-folderseal": "folderseal.mjs",
     "riskrouter-dbseal": "dbseal.mjs",
-    "riskrouter-inspector": "inspector.mjs"
+    "riskrouter-inspector": "inspector.mjs",
+    "riskrouter-inference": "inference.mjs"
   },
   "files": [
     "recorder.mjs",
@@ -36,7 +38,8 @@
     "inspector.mjs",
     "dossier.mjs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "inference.mjs"
   ],
   "engines": {
     "node": ">=20"
