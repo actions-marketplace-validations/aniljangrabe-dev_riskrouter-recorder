@@ -124,10 +124,113 @@ def commit_inference(recorder, **call):
     return record
 
 
+# ----------------------------------------------------- ECDSA on P-256 and P-384, verification only
+
+_CURVES = {
+    "P-256": dict(p=2**256 - 2**224 + 2**192 + 2**96 - 1,
+                  b=0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B,
+                  n=0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551,
+                  g=(0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+                     0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5), size=32, hash=hashlib.sha256),
+    "P-384": dict(p=2**384 - 2**128 - 2**96 + 2**32 - 1,
+                  b=0xB3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF,
+                  n=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973,
+                  g=(0xAA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A385502F25DBF55296C3A545E3872760AB7,
+                     0x3617DE4A96262C6F5D9E98BF9292DC29F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F),
+                  size=48, hash=hashlib.sha384),
+}
+
+
+def _ec_add(c, p1, p2):
+    P = c["p"]
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    if p1[0] == p2[0] and (p1[1] + p2[1]) % P == 0:
+        return None
+    if p1 == p2:
+        lam = (3 * p1[0] * p1[0] - 3) * pow(2 * p1[1], -1, P) % P
+    else:
+        lam = (p2[1] - p1[1]) * pow(p2[0] - p1[0], -1, P) % P
+    x3 = (lam * lam - p1[0] - p2[0]) % P
+    return x3, (lam * (p1[0] - x3) - p1[1]) % P
+
+
+def _ec_mul(c, k, pt):
+    out = None
+    while k:
+        if k & 1:
+            out = _ec_add(c, out, pt)
+        pt = _ec_add(c, pt, pt)
+        k >>= 1
+    return out
+
+
+def _b64url(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _ecdsa_verify(crv, x, y, message, sig):
+    c = _CURVES[crv]
+    P, n, size = c["p"], c["n"], c["size"]
+    q = (x, y)
+    if not (0 <= x < P and 0 <= y < P) or (y * y - (x ** 3 - 3 * x + c["b"])) % P:
+        return False
+    if len(sig) != 2 * size:
+        return False
+    r, s = int.from_bytes(sig[:size], "big"), int.from_bytes(sig[size:], "big")
+    if not (0 < r < n and 0 < s < n):
+        return False
+    e = int.from_bytes(c["hash"](message).digest(), "big")
+    w = pow(s, -1, n)
+    pt = _ec_add(c, _ec_mul(c, e * w % n, c["g"]), _ec_mul(c, r * w % n, q))
+    return pt is not None and pt[0] % n == r
+
+
+def _nras_parts(token):
+    """A JWT is itself; NRAS answers [["JWT", overall], {gpu: token}]: the overall token and the per-GPU tokens."""
+    text = token.decode("utf-8", "replace") if isinstance(token, (bytes, bytearray)) else str(token)
+    text = text.strip()
+    if not text.startswith("["):
+        return text, []
+    try:
+        doc = json.loads(text)
+        overall = str(doc[0][1]) if isinstance(doc[0], list) else str(doc[0])
+        gpus = [(k, str(v)) for k, v in doc[1].items()] if len(doc) > 1 and isinstance(doc[1], dict) else []
+        return overall, gpus
+    except Exception:
+        return text, []
+
+
+def verify_jwt(jwt, jwks):
+    """(True, kid, claims) when a key of the key set signed the JWT (ES256 or ES384); else (False, reason, None)."""
+    parts = str(jwt).strip().split(".")
+    if len(parts) != 3:
+        return False, "not a JWT", None
+    try:
+        header, claims = json.loads(_b64url(parts[0])), json.loads(_b64url(parts[1]))
+    except Exception:
+        return False, "the JWT's header or claims are not JSON", None
+    want = {"ES256": "P-256", "ES384": "P-384"}.get(header.get("alg"))
+    if not want:
+        return False, "algorithm %s is not accepted (ES256 or ES384 only)" % header.get("alg"), None
+    keys = [k for k in (jwks or {}).get("keys", []) if k.get("kty") == "EC" and k.get("crv") == want
+            and (not header.get("kid") or k.get("kid") == header.get("kid"))]
+    if not keys:
+        return False, "no key %sin the key set" % ("with kid %s " % header["kid"] if header.get("kid") else ""), None
+    message = ("%s.%s" % (parts[0], parts[1])).encode("ascii")
+    sig = _b64url(parts[2])
+    for k in keys:
+        x, y = int.from_bytes(_b64url(k["x"]), "big"), int.from_bytes(_b64url(k["y"]), "big")
+        if _ecdsa_verify(want, x, y, message, sig):
+            return True, k.get("kid"), claims
+    return False, "the signature does not verify against the key set", None
+
+
 def eat_nonce(token):
     """The nonces an EAT (RFC 9711) token in JWT form carries, or None. Its signature is not checked here."""
-    if isinstance(token, (bytes, bytearray)):
-        token = token.decode("utf-8", "replace")
+    token = _nras_parts(token)[0]
     parts = str(token).strip().split(".")
     if len(parts) != 3:
         return None
@@ -141,7 +244,7 @@ def eat_nonce(token):
     return [str(x) for x in n] if isinstance(n, list) else [str(n)]
 
 
-def check_inference(record, input=None, output=None, model_digest=None, attestation_token=None, proof_bytes=None):
+def check_inference(record, input=None, output=None, model_digest=None, attestation_token=None, jwks=None, proof_bytes=None, now=None):
     """Lines of ("ok" | "failed" | "skipped", text), like the verifiers'."""
     out = []
 
@@ -174,7 +277,25 @@ def check_inference(record, input=None, output=None, model_digest=None, attestat
                            else ("failed", "attestation: the token was issued for another nonce"))
             else:
                 out.append(("skipped", "attestation: not an EAT token in JWT form; check its nonce with the vendor's tools"))
-            out.append(("skipped", "attestation signature: check it with the hardware vendor's verifier"))
+            if jwks:
+                overall, gpus = _nras_parts(attestation_token)
+                ok, kid, claims = verify_jwt(overall, jwks)
+                if not ok:
+                    out.append(("failed", "attestation signature: %s" % kid))
+                else:
+                    out.append(("ok", "attestation signature: verifies against key %s of the key set you supplied" % (kid or "(no kid)")))
+                    result = claims.get("x-nvidia-overall-att-result")
+                    if result is True:
+                        out.append(("ok", "attestation: the vendor's overall result is a pass (x-nvidia-overall-att-result)"))
+                    elif result is False:
+                        out.append(("failed", "attestation: the vendor's overall result is a failure (x-nvidia-overall-att-result)"))
+                    for gid, t in gpus:
+                        g = verify_jwt(t, jwks)
+                        out.append(("ok", "attestation: the token for %s verifies too" % gid) if g[0]
+                                   else ("failed", "attestation: the token for %s: %s" % (gid, g[1])))
+                out.append(("skipped", "attestation: the key set is yours to have taken from the vendor; whether the hardware itself is honest rests on the vendor's keys"))
+            else:
+                out.append(("skipped", "attestation signature: pass the vendor's key set (jwks) to check it here, or use the vendor's verifier"))
         else:
             out.append(("skipped", "attestation token: not shown"))
     if record.get("proof_digest"):

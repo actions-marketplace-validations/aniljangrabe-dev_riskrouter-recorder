@@ -20,11 +20,11 @@
  *   node inference.mjs model <weight files...>                  the model digest
  *   node inference.mjs nonce <model_digest> <input file>         the attestation nonce
  *   node inference.mjs check <bundle.json> --input f --output f [--model-digest hex]
- *                            [--attestation token-file] [--proof proof-file]
+ *                            [--attestation token-file [--jwks vendor-keys.json]] [--proof proof-file]
  *
- * What it does not do: it does not make a model's answer right, and it does
- * not check an attestation's signature, which is the hardware vendor's
- * verifier's work. The log shows when the commitment was made and that it was
+ * What it does not do: it does not make a model's answer right. It checks an
+ * attestation's signature only against a key set you took from the vendor
+ * (--jwks); whether the hardware itself is honest rests on the vendor's keys. The log shows when the commitment was made and that it was
  * never changed.
  *
  * No dependencies. Apache-2.0, like the rest of recorders/.
@@ -122,7 +122,7 @@ export function commitInference(recorder, call) {
 
 /** The nonce an EAT (RFC 9711) token in JWT form carries, or null when the token is not one. Its signature is not checked here. */
 export function eatNonce(token) {
-  const parts = String(token).trim().split('.');
+  const parts = overallJwt(token).split('.');
   if (parts.length !== 3) return null;
   try {
     const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
@@ -132,11 +132,55 @@ export function eatNonce(token) {
 }
 
 /**
+ * The token to read claims from. A JWT is itself; NVIDIA's attestation service (NRAS) answers with a JSON array,
+ * [["JWT", <overall token>], { <GPU id>: <per-GPU token>, ... }], whose first entry is the overall result.
+ */
+function nrasParts(token) {
+  const text = String(Buffer.isBuffer(token) ? token.toString('utf8') : token).trim();
+  if (!text.startsWith('[')) return { overall: text, gpus: [] };
+  try {
+    const doc = JSON.parse(text);
+    const overall = Array.isArray(doc[0]) ? String(doc[0][1]) : String(doc[0]);
+    const gpus = doc[1] && typeof doc[1] === 'object' ? Object.entries(doc[1]).map(([id, t]) => [id, String(t)]) : [];
+    return { overall, gpus };
+  } catch { return { overall: text, gpus: [] }; }
+}
+const overallJwt = (token) => nrasParts(token).overall;
+
+/**
+ * Verify a JWT's signature against a JSON Web Key Set the checker saved from the vendor (for NVIDIA's attestation
+ * service, its published key set). ES256 and ES384 on P-256 and P-384. Offline: the key set is a file, never fetched here.
+ * Returns { ok, kid, claims } or { ok: false, reason }.
+ */
+export function verifyJwt(jwt, jwks) {
+  const parts = String(jwt).trim().split('.');
+  if (parts.length !== 3) return { ok: false, reason: 'not a JWT' };
+  let header, claims;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch { return { ok: false, reason: 'the JWT\'s header or claims are not JSON' }; }
+  const hash = { ES256: 'sha256', ES384: 'sha384' }[header.alg];
+  if (!hash) return { ok: false, reason: `algorithm ${header.alg} is not accepted (ES256 or ES384 only)` };
+  const keys = (jwks?.keys || []).filter((k) => k.kty === 'EC' && (!header.kid || k.kid === header.kid));
+  if (!keys.length) return { ok: false, reason: `no key ${header.kid ? `with kid ${header.kid} ` : ''}in the key set` };
+  const input = Buffer.from(`${parts[0]}.${parts[1]}`, 'ascii');
+  const sig = Buffer.from(parts[2], 'base64url');
+  for (const k of keys) {
+    try {
+      const key = crypto.createPublicKey({ key: { kty: 'EC', crv: k.crv, x: k.x, y: k.y }, format: 'jwk' });
+      if (crypto.verify(hash, input, { key, dsaEncoding: 'ieee-p1363' }, sig)) return { ok: true, kid: k.kid || null, claims };
+    } catch { /* a key of another curve: try the next */ }
+  }
+  return { ok: false, reason: 'the signature does not verify against the key set' };
+}
+
+/**
  * Check an ai.inference record against what is shown: the input and output (or a re-run's
  * output), the model digest, the attestation token and the proof file. Each line is
  * { ok }, { failed } or { skipped }, like the verifiers'.
  */
-export function checkInference(record, { input, output, modelDigest: model, attestationToken, proofBytes } = {}) {
+export function checkInference(record, { input, output, modelDigest: model, attestationToken, jwks, proofBytes, now = new Date() } = {}) {
   const lines = [];
   const same = (what, want, got) => lines.push(want === got ? { ok: `${what} matches the record` } : { failed: `${what} does not match the record` });
   if (record?.kind !== KIND) return [{ failed: `not an ${KIND} record` }];
@@ -151,7 +195,28 @@ export function checkInference(record, { input, output, modelDigest: model, atte
       const carried = eatNonce(attestationToken);
       if (carried) lines.push(carried.includes(nonce) ? { ok: 'attestation: the token carries this call\'s nonce (eat_nonce)' } : { failed: 'attestation: the token was issued for another nonce' });
       else lines.push({ skipped: 'attestation: not an EAT token in JWT form; check its nonce with the vendor\'s tools' });
-      lines.push({ skipped: 'attestation signature: check it with the hardware vendor\'s verifier' });
+      if (jwks) {
+        const { overall, gpus } = nrasParts(attestationToken);
+        const v = verifyJwt(overall, jwks);
+        if (!v.ok) lines.push({ failed: `attestation signature: ${v.reason}` });
+        else {
+          lines.push({ ok: `attestation signature: verifies against key ${v.kid || '(no kid)'} of the key set you supplied` });
+          const result = v.claims['x-nvidia-overall-att-result'];
+          if (result === true) lines.push({ ok: 'attestation: the vendor\'s overall result is a pass (x-nvidia-overall-att-result)' });
+          else if (result === false) lines.push({ failed: 'attestation: the vendor\'s overall result is a failure (x-nvidia-overall-att-result)' });
+          if (typeof v.claims.iat === 'number') lines.push({ ok: `attestation: issued at ${new Date(v.claims.iat * 1000).toISOString()}` });
+          if (typeof v.claims.exp === 'number' && v.claims.exp * 1000 < new Date(now).getTime()) {
+            lines.push({ skipped: 'attestation: the token has expired since; that is expected for an old record, and its signature still shows what the vendor said then' });
+          }
+          for (const [id, t] of gpus) {
+            const g = verifyJwt(t, jwks);
+            lines.push(g.ok ? { ok: `attestation: the token for ${id} verifies too` } : { failed: `attestation: the token for ${id}: ${g.reason}` });
+          }
+        }
+        lines.push({ skipped: 'attestation: the key set is yours to have taken from the vendor; whether the hardware itself is honest rests on the vendor\'s keys' });
+      } else {
+        lines.push({ skipped: 'attestation signature: pass the vendor\'s key set (--jwks) to check it here, or use the vendor\'s verifier' });
+      }
     } else lines.push({ skipped: 'attestation token: not shown' });
   }
   if (record.proof_digest) {
@@ -177,13 +242,14 @@ function main() {
       const [model, file] = argv;
       console.log(inferenceNonce(model, fileDigest(file)));
     } else if (mode === 'check') {
-      const o = ['--input', '--output', '--model-digest', '--attestation', '--proof'].reduce((acc, n) => {
+      const o = ['--input', '--output', '--model-digest', '--attestation', '--jwks', '--proof'].reduce((acc, n) => {
         const r = opt(acc.rest, n); acc[n] = r.value; acc.rest = r.rest; return acc;
       }, { rest: argv });
       const doc = JSON.parse(fs.readFileSync(o.rest[0], 'utf8'));
       const read = (f) => (f ? fs.readFileSync(f) : undefined);
       const lines = checkInference(doc.record || doc, { input: read(o['--input']), output: read(o['--output']),
-        modelDigest: o['--model-digest'], attestationToken: read(o['--attestation']), proofBytes: read(o['--proof']) });
+        modelDigest: o['--model-digest'], attestationToken: read(o['--attestation']),
+        jwks: o['--jwks'] ? JSON.parse(fs.readFileSync(o['--jwks'], 'utf8')) : undefined, proofBytes: read(o['--proof']) });
       for (const l of lines) console.log(l.ok ? `OK    ${l.ok}` : l.failed ? `FAIL  ${l.failed}` : `SKIP  ${l.skipped}`);
       console.log('The log proof of the record itself: node tools/records.mjs check <bundle.json>');
       process.exit(lines.some((l) => l.failed) ? 1 : 0);
