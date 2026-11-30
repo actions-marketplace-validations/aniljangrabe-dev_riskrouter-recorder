@@ -271,6 +271,8 @@ export function verifyJournal(input, { checkpoints: receipts = [] } = {}) {
  * @param {string} [o.journal]   where records, salts and outcomes are kept (default ./evidence-journal.jsonl)
  * @param {string} [o.chainSecret]  hex; with it, records go in numbered completeness chains (docs/completeness.md)
  * @param {string} [o.chain]     the chain a record goes in when record() names none
+ * @param {string} [o.saltSecret]  hex; with it, each salt is derived from the secret and the record, so a lost
+ *                               journal's salts can be rebuilt from the record and the secret (docs/salt-recovery.md)
  * @param {number} [o.checkpointEvery]  with a key: before a flush, seal the journal's head once this many
  *                               records have been journalled since the last checkpoint (0, the default: only checkpoint())
  */
@@ -284,6 +286,7 @@ export function createRecorder({
   chainSecret = process.env.RISKROUTER_CHAIN_SECRET || null,
   chain: defaultChain = null,
   checkpointEvery = 0,
+  saltSecret = process.env.RISKROUTER_SALT_SECRET || null,
   fetchImpl = globalThis.fetch,
   onError = (e) => console.error(`riskrouter-recorder: ${e.message}`)
 } = {}) {
@@ -358,6 +361,7 @@ export function createRecorder({
     return { sent: recorded + refused, recorded, refused, pending: 0 };
   }
 
+  if (saltSecret !== null && !/^(?:[0-9a-f]{2}){16,64}$/.test(saltSecret)) throw new Error('saltSecret is 16 to 64 bytes written as lowercase hex');
   if (chainSecret !== null && !/^(?:[0-9a-f]{2}){16,64}$/.test(chainSecret)) throw new Error('chainSecret is 16 to 64 bytes written as lowercase hex');
   const tagOf = (name) => crypto.createHmac('sha256', Buffer.from(chainSecret, 'hex')).update(`riskrouter-chain-tag|1|${name}`, 'utf8').digest('hex');
 
@@ -382,8 +386,12 @@ export function createRecorder({
         link = { chain_tag, chain_seq: (last?.seq ?? 0) + 1, chain_prev: last?.digest ?? '0'.repeat(64) };
         record = { ...record, ...link };
       }
-      const salt_hex = crypto.randomBytes(16).toString('hex');
+      // With a salt secret: HMAC-SHA256(secret, "riskrouter-salt|1|" || canonical record), first 16 bytes (shamir.mjs).
+      const salt_hex = saltSecret
+        ? crypto.createHmac('sha256', Buffer.from(saltSecret, 'hex')).update('riskrouter-salt|1|' + canonicalRecord(record), 'utf8').digest().subarray(0, 16).toString('hex')
+        : crypto.randomBytes(16).toString('hex');
       const record_digest = recordDigest(salt_hex, record);
+      if (j.entries.has(record_digest)) throw new RecordError('this exact record is already journalled: with a salt secret, identical records give identical digests, so give each a record_id');
       // A copy: what the caller changes afterwards is not what was digested.
       record = JSON.parse(canonicalRecord(record));
       const chained = link ? { chain_tag: link.chain_tag, chain_seq: link.chain_seq } : {};

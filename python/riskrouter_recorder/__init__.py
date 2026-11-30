@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 
 __all__ = ["Recorder", "EvidenceHandler", "EvidenceSpanProcessor", "canonical_record", "record_digest", "digest_file",
            "RecordError", "JOURNAL_FORMAT", "BUNDLE_FORMAT",
-           "JOURNAL_FORMAT_V1", "CHECKPOINT_KIND", "journal_line_hash", "verify_journal"]
+           "JOURNAL_FORMAT_V1", "CHECKPOINT_KIND", "derive_salt", "journal_line_hash", "verify_journal"]
 
 JOURNAL_FORMAT = "riskrouter-evidence-journal|2"
 # Journals written before the chain (no n, no prev): still read and appended to, never chained.
@@ -95,6 +95,13 @@ def canonical_record(record, _depth=1, _where="$"):
 def record_digest(salt_hex, record):
     """SHA-256(salt || UTF-8(canonical)), lowercase hex."""
     return hashlib.sha256(bytes.fromhex(salt_hex) + canonical_record(record).encode("utf-8")).hexdigest()
+
+
+def derive_salt(secret_hex, record):
+    """A record's salt under a salt secret: HMAC-SHA256(secret, "riskrouter-salt|1|" || canonical), first 16 bytes, hex."""
+    if not re.match(r"^(?:[0-9a-f]{2}){16,64}\Z", str(secret_hex)):
+        raise ValueError("the salt secret is 16 to 64 bytes written as lowercase hex")
+    return hmac.new(bytes.fromhex(secret_hex), ("riskrouter-salt|1|" + canonical_record(record)).encode("utf-8"), hashlib.sha256).digest()[:16].hex()
 
 
 def digest_file(path, chunk=1 << 20):
@@ -315,17 +322,22 @@ class Recorder:
     signer    optional: an object with sign_claim(kind, digest), e.g. signer.py from the kit, for v3 leaves
     chain_secret  hex; with it, records go in numbered completeness chains (RISKROUTER_CHAIN_SECRET)
     chain     the chain a record goes in when record() names none
+    salt_secret  hex; with it, each salt is derived from the secret and the record, so a lost journal's salts can
+              be rebuilt from the record and the secret (RISKROUTER_SALT_SECRET, docs/salt-recovery.md)
     checkpoint_every  with a key: before a flush, seal the journal's head once this many records have been
               journalled since the last checkpoint (0, the default: only checkpoint())
     """
 
     def __init__(self, api_key=None, api=None, journal="evidence-journal.jsonl", batch_size=_BATCH_MAX,
-                 flush_interval=5.0, signer=None, timeout=20, start_thread=True, chain_secret=None, chain=None, checkpoint_every=0):
+                 flush_interval=5.0, signer=None, timeout=20, start_thread=True, chain_secret=None, chain=None, checkpoint_every=0, salt_secret=None):
         self.chain_secret = chain_secret if chain_secret is not None else os.environ.get("RISKROUTER_CHAIN_SECRET")
         if self.chain_secret is not None and not re.match(r"^(?:[0-9a-f]{2}){16,64}\Z", self.chain_secret):
             raise ValueError("chain_secret is 16 to 64 bytes written as lowercase hex")
         self.default_chain = chain
         self.checkpoint_every = int(checkpoint_every)
+        self.salt_secret = salt_secret if salt_secret is not None else os.environ.get("RISKROUTER_SALT_SECRET")
+        if self.salt_secret is not None and not re.match(r"^(?:[0-9a-f]{2}){16,64}\Z", self.salt_secret):
+            raise ValueError("salt_secret is 16 to 64 bytes written as lowercase hex")
         self.api_key = api_key if api_key is not None else os.environ.get("RISKROUTER_API_KEY")
         self.api = (api or os.environ.get("RISKROUTER_BASE") or "https://api.riskrouter.eu").rstrip("/")
         self.batch_size = max(1, min(_BATCH_MAX, int(batch_size)))
@@ -368,8 +380,13 @@ class Recorder:
                 seq, prev = self._journal.chains.get(tag, (0, "0" * 64))
                 link = {"chain_tag": tag, "chain_seq": seq + 1, "chain_prev": prev}
                 record = dict(record, **link)
-            salt_hex = secrets.token_hex(16)
+            if self.salt_secret:
+                salt_hex = derive_salt(self.salt_secret, record)
+            else:
+                salt_hex = secrets.token_hex(16)
             digest = record_digest(salt_hex, record)
+            if digest in self._journal.entries:
+                raise RecordError("this exact record is already journalled: with a salt secret, identical records give identical digests, so give each a record_id")
             # A copy: what the caller changes afterwards is not what was digested.
             record = json.loads(canonical_record(record))
             chained = {"chain_tag": link["chain_tag"], "chain_seq": link["chain_seq"]} if link else {}

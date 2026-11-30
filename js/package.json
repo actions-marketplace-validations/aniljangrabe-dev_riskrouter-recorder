@@ -16,7 +16,8 @@
     "./inspector": "./inspector.mjs",
     "./inference": "./inference.mjs",
     "./delegation": "./delegation.mjs",
-    "./journal": "./journal.mjs"
+    "./journal": "./journal.mjs",
+    "./shamir": "./shamir.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -27,11 +28,13 @@
     "riskrouter-dbseal": "dbseal.mjs",
     "riskrouter-inspector": "inspector.mjs",
     "riskrouter-inference": "inference.mjs",
-    "riskrouter-journal": "journal.mjs"
+    "riskrouter-journal": "journal.mjs",
+    "riskrouter-shamir": "shamir.mjs"
   },
   "files": [
     "recorder.mjs",
     "journal.mjs",
+    "shamir.mjs",
     "agents.mjs",
     "mcp-server.mjs",
     "logseal.mjs",
