@@ -22,7 +22,11 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
-export const JOURNAL_FORMAT = 'riskrouter-evidence-journal|1';
+export const JOURNAL_FORMAT = 'riskrouter-evidence-journal|2';
+/** Journals written before the chain (no n, no prev): still read and appended to, never chained. */
+export const JOURNAL_FORMAT_V1 = 'riskrouter-evidence-journal|1';
+export const JOURNAL_LINE_PREFIX = 'riskrouter-journal-line|1|';
+export const CHECKPOINT_KIND = 'journal.checkpoint';
 export const BUNDLE_FORMAT = 'riskrouter-record-bundle|1';
 export const KIND = /^[a-z0-9][a-z0-9.-]{0,39}$/;
 const RECORD_KEY = /^[a-z][a-z0-9_]{0,63}$/;
@@ -108,17 +112,31 @@ export async function createSigner(pkcs8B64) {
 
 /* ------------------------------------------------------------- journal */
 
+/**
+ * A line's hash: SHA-256(UTF-8("riskrouter-journal-line|1|" || RFC 8785 of the line without
+ * `record` and `salt_hex`)). The record stays bound through record_digest, which the verifier
+ * recomputes, so a record can be erased from its line without breaking the chain.
+ */
+export function journalLineHash(line) {
+  const { record, salt_hex, ...rest } = line;
+  return crypto.createHash('sha256').update(JOURNAL_LINE_PREFIX + canonicalRecord(rest), 'utf8').digest('hex');
+}
+
 function openJournal(file) {
   if (!fs.existsSync(file)) {
-    fs.writeFileSync(file, JSON.stringify({ format: JOURNAL_FORMAT }) + '\n', { mode: 0o600, flag: 'wx' });
+    const header = { format: JOURNAL_FORMAT, journal_id: crypto.randomBytes(16).toString('hex'), n: 0 };
+    fs.writeFileSync(file, JSON.stringify(header) + '\n', { mode: 0o600, flag: 'wx' });
   }
   const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l, i) => {
     try { return JSON.parse(l); } catch { throw new Error(`${file}: line ${i + 1} is not JSON`); }
   });
-  if (lines[0]?.format !== JOURNAL_FORMAT) throw new Error(`${file} is not a ${JOURNAL_FORMAT} journal`);
+  const chained = lines[0]?.format === JOURNAL_FORMAT;
+  if (!chained && lines[0]?.format !== JOURNAL_FORMAT_V1) throw new Error(`${file} is not a ${JOURNAL_FORMAT} journal`);
   const entries = new Map();
   const chains = new Map();   // chain_tag -> { seq, digest } of the last record journalled in it
+  let sinceCheckpoint = 0;    // records journalled since the last checkpoint
   for (const l of lines.slice(1)) {
+    if (l.type === 'pending') sinceCheckpoint = l.kind === CHECKPOINT_KIND ? 0 : sinceCheckpoint + 1;
     const e = entries.get(l.record_digest) || {};
     if (l.type === 'pending' && l.chain_tag) {
       Object.assign(e, { chain_tag: l.chain_tag, chain_seq: l.chain_seq });
@@ -129,16 +147,119 @@ function openJournal(file) {
     else if (l.type === 'refused') Object.assign(e, { state: 'refused', code: l.code, reason: l.reason });
     entries.set(l.record_digest, e);
   }
+  const last = lines[lines.length - 1];
+  const head = { journal_id: chained ? lines[0].journal_id : null, n: chained ? last.n : null, hash: chained ? journalLineHash(last) : null };
+  if (chained && last.n !== lines.length - 1) throw new Error(`${file}: the journal's lines are not numbered in turn; check it with verifyJournal before writing to it`);
   const fd = fs.openSync(file, 'a', 0o600);
   return {
     entries,
     chains,
+    head,
+    chained,
+    get sinceCheckpoint() { return sinceCheckpoint; },
     append(line) {
-      fs.writeSync(fd, JSON.stringify({ ...line, at: new Date().toISOString() }) + '\n');
+      const full = { ...line, at: new Date().toISOString() };
+      if (chained) Object.assign(full, { n: head.n + 1, prev: head.hash });
+      const hash = chained ? journalLineHash(full) : null;   // before writing: a line that cannot be hashed is never written
+      fs.writeSync(fd, JSON.stringify(full) + '\n');
       fs.fsyncSync(fd);
+      if (chained) Object.assign(head, { n: full.n, hash });
+      if (line.type === 'pending') sinceCheckpoint = line.kind === CHECKPOINT_KIND ? 0 : sinceCheckpoint + 1;
     },
     close() { fs.closeSync(fd); }
   };
+}
+
+/**
+ * Check a journal (its text, or a file's path): every line numbered in turn and linked to the one
+ * before, every record still giving the digest it was journalled under, and every checkpoint
+ * sealed in the log naming a line this journal still has. Lines of { ok }, { failed }, { skipped }.
+ */
+export function verifyJournal(input, { checkpoints: receipts = [] } = {}) {
+  const text = input.includes('\n') || input.startsWith('{') ? input : fs.readFileSync(input, 'utf8');
+  const out = [];
+  const fail = (m) => { out.push({ failed: m }); return { lines: out }; };
+  const raw = text.split('\n');
+  if (raw[raw.length - 1] !== '') return fail('the last line is cut short (no newline): the journal was truncated or is still being written');
+  let lines;
+  try { lines = raw.slice(0, -1).map((l) => JSON.parse(l)); } catch { return fail('a line is not JSON'); }
+  const hdr = lines[0] || {};
+  const chained = hdr.format === JOURNAL_FORMAT;
+  if (!chained && hdr.format !== JOURNAL_FORMAT_V1) return fail(`not a ${JOURNAL_FORMAT} journal`);
+  if (chained && (!/^[0-9a-f]{32}$/.test(hdr.journal_id || '') || hdr.n !== 0)) return fail('the journal header is malformed');
+  const hashes = [];
+  const pendingAt = new Map();
+  let erased = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (chained) {
+      if (l.n !== i) return fail(`line ${i + 1} is numbered ${l.n}, not ${i}: a line was removed, added or moved`);
+      if (i > 0 && l.prev !== hashes[i - 1]) return fail(`line ${i + 1} does not follow from line ${i}: a line before it was changed`);
+      let h;
+      try { h = journalLineHash(l); } catch (e) { return fail(`line ${i + 1}: ${e.message}`); }
+      hashes.push(h);
+    }
+    if (i === 0) continue;
+    if (l.type === 'pending') {
+      if (!/^[0-9a-f]{64}$/.test(l.record_digest || '')) return fail(`line ${i + 1} has no record digest`);
+      if (pendingAt.has(l.record_digest)) return fail(`line ${i + 1} journals a record already journalled at line ${pendingAt.get(l.record_digest) + 1}`);
+      pendingAt.set(l.record_digest, i);
+      const hasRecord = 'record' in l, hasSalt = 'salt_hex' in l;
+      if (!hasRecord && !hasSalt) { erased++; continue; }
+      if (hasRecord !== hasSalt) return fail(`line ${i + 1} keeps a record without its salt, or a salt without its record`);
+      let d;
+      try { d = recordDigest(l.salt_hex, l.record); } catch (e) { return fail(`line ${i + 1}: ${e.message}`); }
+      if (d !== l.record_digest) return fail(`line ${i + 1}: the record no longer gives the digest it was journalled under; it was changed`);
+    } else if (l.type === 'recorded' || l.type === 'refused') {
+      if (!pendingAt.has(l.record_digest)) return fail(`line ${i + 1} reports an outcome for a record no earlier line journals`);
+    } else return fail(`line ${i + 1} is of no known type`);
+  }
+  const records = pendingAt.size;
+  out.push({ ok: `${records} record${records === 1 ? '' : 's'} each still give${records === 1 ? 's' : ''} the digest ${records === 1 ? 'it was' : 'they were'} journalled under${erased ? ` (${erased} erased: digest kept, record and salt gone)` : ''}` });
+  if (!chained) {
+    out.push({ skipped: `a ${JOURNAL_FORMAT_V1} journal is not chained: a removed or reordered line cannot be detected; start a new journal to get the chain` });
+    return { lines: out, chained: false };
+  }
+  const head = { journal_id: hdr.journal_id, n: lines.length - 1, hash: hashes[hashes.length - 1] };
+  out.push({ ok: `${lines.length} lines numbered 0 to ${head.n}, each linked to the one before; head ${head.hash}` });
+  // Checkpoints: records of kind journal.checkpoint naming this journal, a line and its hash.
+  const outcomes = new Map();
+  for (const l of lines) if (l.type === 'recorded') outcomes.set(l.record_digest, l);
+  const checkpoints = [];
+  for (const [digest, i] of pendingAt) {
+    const l = lines[i];
+    if (l.kind !== CHECKPOINT_KIND) continue;
+    const r = l.record;
+    if (!r) continue;
+    if (r.journal_id !== hdr.journal_id) return fail(`line ${i + 1} is a checkpoint of another journal`);
+    if (!Number.isSafeInteger(r.n) || r.n < 0 || r.n >= i) return fail(`line ${i + 1} is a checkpoint of a line that does not come before it`);
+    if (r.head !== hashes[r.n]) return fail(`the checkpoint at line ${i + 1} names a head for line ${r.n + 1} this journal no longer has: lines up to it were changed`);
+    const got = outcomes.get(digest);
+    checkpoints.push({ line: i, n: r.n, head: r.head, record_digest: digest, ...(got ? { leaf_index: got.leaf_index, created_at: got.created_at } : {}) });
+  }
+  const sealed = checkpoints.filter((c) => c.leaf_index !== undefined);
+  if (!checkpoints.length) out.push({ skipped: 'no checkpoint: nothing outside this file fixes it, so a journal rewritten from the start, or cut short, would still read as intact. Call checkpoint(), or set checkpointEvery' });
+  else if (!sealed.length) out.push({ skipped: `${checkpoints.length} checkpoint${checkpoints.length === 1 ? '' : 's'} journalled, none recorded in the log yet` });
+  else {
+    const c = sealed[sealed.length - 1];
+    out.push({ ok: `lines 0 to ${c.n} match checkpoint ${c.record_digest.slice(0, 16)}…, recorded in the log as leaf ${c.leaf_index} at ${c.created_at}` });
+    const after = head.n - c.n;
+    if (after) out.push({ skipped: `${after} line${after === 1 ? '' : 's'} after line ${c.n} ${after === 1 ? 'is' : 'are'} chained but not yet under a checkpoint in the log: if the journal were cut short after line ${c.n}, nothing would show it` });
+  }
+  // Receipts: the bundles of checkpoints as the log holds them. Each must name a line this journal has.
+  for (const b of receipts) {
+    const r = b?.record;
+    if (b?.format !== BUNDLE_FORMAT || r?.kind !== undefined && r.kind !== CHECKPOINT_KIND) return fail('a checkpoint receipt is not a record bundle of a checkpoint');
+    let d;
+    try { d = recordDigest(b.salt_hex, r); } catch (e) { return fail(`a checkpoint receipt: ${e.message}`); }
+    if (r.journal_id !== hdr.journal_id) return fail('a checkpoint receipt names another journal');
+    if (!Number.isSafeInteger(r.n) || r.n < 0 || r.n > head.n || r.head !== hashes[r.n]) return fail(`the checkpoint sealed as ${d.slice(0, 16)}… names line ${r.n}, and this journal's line ${r.n} is not that one: the journal was rewritten or cut short`);
+    if (!pendingAt.has(d)) return fail(`the checkpoint sealed as ${d.slice(0, 16)}… is not in this journal: its line was removed or rewritten`);
+    out.push({ ok: `lines 0 to ${r.n} are the ones sealed by the checkpoint receipt ${d.slice(0, 16)}… (leaf ${b.proof?.entry?.leaf_index ?? b.proof?.leaf_index ?? '?'})` });
+  }
+  if (receipts.length) out.push({ skipped: 'that each receipt\'s proof holds against the log\'s signed head: records.mjs check on each bundle' });
+  else if (sealed.length) out.push({ skipped: 'that the checkpoint\'s digest is in the log as written here: pass its receipt (bundle()), and check it with records.mjs check' });
+  return { lines: out, chained: true, head, checkpoints };
 }
 
 /* ------------------------------------------------------------ recorder */
@@ -150,6 +271,8 @@ function openJournal(file) {
  * @param {string} [o.journal]   where records, salts and outcomes are kept (default ./evidence-journal.jsonl)
  * @param {string} [o.chainSecret]  hex; with it, records go in numbered completeness chains (docs/completeness.md)
  * @param {string} [o.chain]     the chain a record goes in when record() names none
+ * @param {number} [o.checkpointEvery]  with a key: before a flush, seal the journal's head once this many
+ *                               records have been journalled since the last checkpoint (0, the default: only checkpoint())
  */
 export function createRecorder({
   apiKey = process.env.RISKROUTER_API_KEY || null,
@@ -160,6 +283,7 @@ export function createRecorder({
   signer = null,
   chainSecret = process.env.RISKROUTER_CHAIN_SECRET || null,
   chain: defaultChain = null,
+  checkpointEvery = 0,
   fetchImpl = globalThis.fetch,
   onError = (e) => console.error(`riskrouter-recorder: ${e.message}`)
 } = {}) {
@@ -206,7 +330,7 @@ export function createRecorder({
       const named = message.match(/^Entry (\d+):/);
       const bad = named ? batch[Number(named[1])] : batch.length === 1 ? batch[0] : null;
       if (bad) {
-        j.append({ type: 'refused', record_digest: bad.record_digest, code, reason: message.slice(0, 300) });
+        j.append({ type: 'refused', record_digest: bad.record_digest, code, reason: [...message].slice(0, 300).join('') });
         Object.assign(j.entries.get(bad.record_digest), { state: 'refused', code, reason: message });
         return { refused: 1, retry: batch.length > 1 };
       }
@@ -217,6 +341,7 @@ export function createRecorder({
 
   async function flushOnce() {
     if (!apiKey) return { sent: 0, local_only: true, pending: pending().length };
+    if (checkpointEvery > 0 && j.chained && j.sinceCheckpoint >= checkpointEvery) recorder.checkpoint();
     let recorded = 0;
     let refused = 0;
     let queue = pending();
@@ -247,7 +372,7 @@ export function createRecorder({
       if (closed) throw new Error('the recorder is closed');
       const k = kind ?? record?.kind;
       if (typeof k !== 'string' || !KIND.test(k)) throw new RecordError('a record needs a kind: lower-case letters, digits, dots and hyphens, up to 40 characters');
-      const chainName = chain ?? defaultChain;
+      const chainName = chain === false ? null : chain ?? defaultChain;
       let link = null;
       if (chainName != null) {
         if (!chainSecret) throw new RecordError('a chain needs the recorder\'s chainSecret (RISKROUTER_CHAIN_SECRET)');
@@ -266,6 +391,23 @@ export function createRecorder({
       j.entries.set(record_digest, { state: 'pending', kind: k, salt_hex, record, ...chained });
       if (link) j.chains.set(link.chain_tag, { seq: link.chain_seq, digest: record_digest });
       return { record_digest, kind: k, salt_hex, ...chained };
+    },
+
+    /**
+     * Seal the journal's head: journal a journal.checkpoint record naming this journal, its last
+     * line and that line's hash, sent at the next flush like any record. Once it is in the log,
+     * the lines up to it cannot be changed, removed or reordered without verifyJournal saying so.
+     */
+    checkpoint() {
+      if (!j.chained) throw new Error(`a ${JOURNAL_FORMAT_V1} journal has no chain to checkpoint; start a new journal`);
+      // With a chain secret, checkpoints go in their own completeness chain, so the log shows how many there are.
+      return recorder.record({ kind: CHECKPOINT_KIND, journal_id: j.head.journal_id, n: j.head.n, head: j.head.hash },
+        { kind: CHECKPOINT_KIND, chain: chainSecret ? `journal:${j.head.journal_id}` : false });
+    },
+
+    /** The journal's id, its last line's number and that line's hash (null for an unchained journal). */
+    journalHead() {
+      return j.chained ? { ...j.head } : null;
     },
 
     /** The chain_tag of a named chain, to give an auditor so they can ask the log about it. */
