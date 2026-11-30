@@ -14,7 +14,8 @@
     "./folderseal": "./folderseal.mjs",
     "./dbseal": "./dbseal.mjs",
     "./inspector": "./inspector.mjs",
-    "./inference": "./inference.mjs"
+    "./inference": "./inference.mjs",
+    "./delegation": "./delegation.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -39,7 +40,8 @@
     "dossier.mjs",
     "README.md",
     "LICENSE",
-    "inference.mjs"
+    "inference.mjs",
+    "delegation.mjs"
   ],
   "engines": {
     "node": ">=20"
