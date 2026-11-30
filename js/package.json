@@ -18,7 +18,8 @@
     "./delegation": "./delegation.mjs",
     "./journal": "./journal.mjs",
     "./shamir": "./shamir.mjs",
-    "./gate": "./gate.mjs"
+    "./gate": "./gate.mjs",
+    "./c2pa": "./c2pa.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -30,13 +31,15 @@
     "riskrouter-inspector": "inspector.mjs",
     "riskrouter-inference": "inference.mjs",
     "riskrouter-journal": "journal.mjs",
-    "riskrouter-shamir": "shamir.mjs"
+    "riskrouter-shamir": "shamir.mjs",
+    "riskrouter-c2pa": "c2pa.mjs"
   },
   "files": [
     "recorder.mjs",
     "journal.mjs",
     "shamir.mjs",
     "gate.mjs",
+    "c2pa.mjs",
     "agents.mjs",
     "mcp-server.mjs",
     "logseal.mjs",

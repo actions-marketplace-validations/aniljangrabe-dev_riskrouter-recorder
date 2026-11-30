@@ -264,3 +264,53 @@ function main() {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('inference.mjs')) main();
+
+/* --------------------------------------------------------- retrieval (RAG) */
+
+/**
+ * Frozen (spec-vectors.json, `retrieval`): the digest of what a retrieval step handed the model, in rank order:
+ *   SHA-256(UTF-8("riskrouter-retrieval|1\n" || for each passage, its SHA-256 in hex || "\n"))
+ * The corpus is fixed the same way as a model's weights, by modelDigest() over the index's files.
+ */
+export const RETRIEVAL_KIND = 'ai.retrieval';
+export const RETRIEVAL_FORMAT = 'riskrouter-retrieval|1';
+
+export function retrievedDigest(passages) {
+  if (!Array.isArray(passages)) throw new Error('passages is the list of passages retrieved, in rank order');
+  return sha256(Buffer.from(`${RETRIEVAL_FORMAT}\n${passages.map((p) => `${sha256(bytes(p))}\n`).join('')}`, 'utf8'));
+}
+
+/** An ai.retrieval record: the corpus, the query and the passages, by digest only. */
+export function retrievalRecord({ recordId, systemRef, corpusDigest, query, passages, inferenceRecordId = null, retrievedAt = new Date() }) {
+  if (!DIGEST.test(corpusDigest || '')) throw new Error('corpusDigest is the 64-hex digest from modelDigest() over the index\'s files');
+  if (!systemRef) throw new Error('systemRef is required');
+  return {
+    pack: PACK, pack_version: PACK_VERSION, kind: RETRIEVAL_KIND,
+    record_id: recordId || `ret-${crypto.randomUUID()}`,
+    system_ref: systemRef, corpus_digest: corpusDigest, query_digest: sha256(bytes(query)),
+    retrieved_digest: retrievedDigest(passages), retrieved_count: passages.length,
+    ...(inferenceRecordId ? { inference_record_id: inferenceRecordId } : {}),
+    retrieved_at: new Date(retrievedAt).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  };
+}
+
+export function commitRetrieval(recorder, r) {
+  const record = retrievalRecord(r);
+  return { record, kept: recorder.record(record, { kind: RETRIEVAL_KIND }) };
+}
+
+/** Check a retrieval record against the query and passages someone shows. Lines of { ok | failed | skipped }. */
+export function checkRetrieval(record, { query, passages, corpusDigest } = {}) {
+  const lines = [];
+  if (record?.kind !== RETRIEVAL_KIND) return [{ failed: `not an ${RETRIEVAL_KIND} record` }];
+  if (query !== undefined) lines.push(sha256(bytes(query)) === record.query_digest ? { ok: 'the query is the one sealed' } : { failed: 'the query is not the one sealed' });
+  else lines.push({ skipped: 'the query: none shown' });
+  if (passages !== undefined) {
+    lines.push(retrievedDigest(passages) === record.retrieved_digest && passages.length === record.retrieved_count
+      ? { ok: `the ${passages.length} passages, in this order, are the ones the model was handed` }
+      : { failed: 'the passages shown are not the ones sealed, or not in the same order' });
+  } else lines.push({ skipped: 'the passages: none shown' });
+  if (corpusDigest !== undefined) lines.push(corpusDigest === record.corpus_digest ? { ok: 'the corpus is the one sealed' } : { failed: 'the corpus is not the one sealed' });
+  lines.push({ skipped: 'that the passages were in the corpus, or that the model used them: a digest shows what was handed over, not what was read' });
+  return lines;
+}

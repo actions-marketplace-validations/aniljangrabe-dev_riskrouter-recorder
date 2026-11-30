@@ -305,3 +305,43 @@ def check_inference(record, input=None, output=None, model_digest=None, attestat
             out.append(("skipped", "proof file: not shown"))
         out.append(("skipped", "proof: check it with %s's own verifier" % (record.get("proof_system") or "its proof system")))
     return out
+
+
+# ------------------------------------------------------------------ retrieval (RAG)
+# Frozen: SHA-256(UTF-8("riskrouter-retrieval|1\n" || for each passage, its SHA-256 hex || "\n")), in rank order.
+
+RETRIEVAL_KIND = "ai.retrieval"
+RETRIEVAL_FORMAT = "riskrouter-retrieval|1"
+
+
+def retrieved_digest(passages):
+    text = RETRIEVAL_FORMAT + "\n" + "".join(_sha256(p) + "\n" for p in passages)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def retrieval_record(system_ref, corpus_digest, query, passages, inference_record_id=None, record_id=None, retrieved_at=None):
+    """An ai.retrieval record: the corpus, the query and the passages handed to the model, by digest only."""
+    if not _DIGEST.match(corpus_digest or ""):
+        raise ValueError("corpus_digest is the 64-hex digest from model_digest() over the index's files")
+    record = {"pack": PACK, "pack_version": PACK_VERSION, "kind": RETRIEVAL_KIND,
+              "record_id": record_id or "ret-" + uuid.uuid4().hex,
+              "system_ref": system_ref, "corpus_digest": corpus_digest, "query_digest": _sha256(query),
+              "retrieved_digest": retrieved_digest(passages), "retrieved_count": len(passages),
+              "retrieved_at": retrieved_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if inference_record_id:
+        record["inference_record_id"] = inference_record_id
+    return record
+
+
+def check_retrieval(record, query=None, passages=None):
+    """[(ok, line)], ok None for what was not shown."""
+    if record.get("kind") != RETRIEVAL_KIND:
+        return [(False, "not an ai.retrieval record")]
+    out = []
+    if query is not None:
+        out.append((_sha256(query) == record.get("query_digest"), "the query is the one sealed" if _sha256(query) == record.get("query_digest") else "the query is not the one sealed"))
+    if passages is not None:
+        same = retrieved_digest(passages) == record.get("retrieved_digest") and len(passages) == record.get("retrieved_count")
+        out.append((same, "the %d passages, in this order, are the ones the model was handed" % len(passages) if same
+                    else "the passages shown are not the ones sealed, or not in the same order"))
+    return out
