@@ -20,7 +20,9 @@
     "./shamir": "./shamir.mjs",
     "./gate": "./gate.mjs",
     "./c2pa": "./c2pa.mjs",
-    "./tpm": "./tpm.mjs"
+    "./tpm": "./tpm.mjs",
+    "./escrow": "./escrow.mjs",
+    "./parametric": "./parametric.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -43,6 +45,8 @@
     "gate.mjs",
     "c2pa.mjs",
     "tpm.mjs",
+    "parametric.mjs",
+    "escrow.mjs",
     "agents.mjs",
     "mcp-server.mjs",
     "logseal.mjs",
