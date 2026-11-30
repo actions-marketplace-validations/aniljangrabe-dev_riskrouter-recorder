@@ -135,7 +135,7 @@ export function eatNonce(token) {
  * The token to read claims from. A JWT is itself; NVIDIA's attestation service (NRAS) answers with a JSON array,
  * [["JWT", <overall token>], { <GPU id>: <per-GPU token>, ... }], whose first entry is the overall result.
  */
-function nrasParts(token) {
+export function nrasParts(token) {
   const text = String(Buffer.isBuffer(token) ? token.toString('utf8') : token).trim();
   if (!text.startsWith('[')) return { overall: text, gpus: [] };
   try {

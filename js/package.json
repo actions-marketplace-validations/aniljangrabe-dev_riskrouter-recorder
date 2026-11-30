@@ -22,7 +22,10 @@
     "./c2pa": "./c2pa.mjs",
     "./tpm": "./tpm.mjs",
     "./escrow": "./escrow.mjs",
-    "./parametric": "./parametric.mjs"
+    "./parametric": "./parametric.mjs",
+    "./eudi": "./eudi.mjs",
+    "./telemetry": "./telemetry.mjs",
+    "./gpu": "./gpu.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -36,7 +39,8 @@
     "riskrouter-journal": "journal.mjs",
     "riskrouter-shamir": "shamir.mjs",
     "riskrouter-c2pa": "c2pa.mjs",
-    "riskrouter-tpm": "tpm.mjs"
+    "riskrouter-tpm": "tpm.mjs",
+    "riskrouter-telemetry": "telemetry.mjs"
   },
   "files": [
     "recorder.mjs",
@@ -46,6 +50,9 @@
     "c2pa.mjs",
     "tpm.mjs",
     "parametric.mjs",
+    "eudi.mjs",
+    "telemetry.mjs",
+    "gpu.mjs",
     "escrow.mjs",
     "agents.mjs",
     "mcp-server.mjs",
