@@ -19,7 +19,8 @@
     "./journal": "./journal.mjs",
     "./shamir": "./shamir.mjs",
     "./gate": "./gate.mjs",
-    "./c2pa": "./c2pa.mjs"
+    "./c2pa": "./c2pa.mjs",
+    "./tpm": "./tpm.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -32,7 +33,8 @@
     "riskrouter-inference": "inference.mjs",
     "riskrouter-journal": "journal.mjs",
     "riskrouter-shamir": "shamir.mjs",
-    "riskrouter-c2pa": "c2pa.mjs"
+    "riskrouter-c2pa": "c2pa.mjs",
+    "riskrouter-tpm": "tpm.mjs"
   },
   "files": [
     "recorder.mjs",
@@ -40,6 +42,7 @@
     "shamir.mjs",
     "gate.mjs",
     "c2pa.mjs",
+    "tpm.mjs",
     "agents.mjs",
     "mcp-server.mjs",
     "logseal.mjs",
