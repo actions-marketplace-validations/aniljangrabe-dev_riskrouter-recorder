@@ -17,7 +17,8 @@
     "./inference": "./inference.mjs",
     "./delegation": "./delegation.mjs",
     "./journal": "./journal.mjs",
-    "./shamir": "./shamir.mjs"
+    "./shamir": "./shamir.mjs",
+    "./gate": "./gate.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -35,6 +36,7 @@
     "recorder.mjs",
     "journal.mjs",
     "shamir.mjs",
+    "gate.mjs",
     "agents.mjs",
     "mcp-server.mjs",
     "logseal.mjs",
