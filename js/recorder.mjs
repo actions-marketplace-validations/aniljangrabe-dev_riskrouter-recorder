@@ -73,6 +73,23 @@ export function recordDigest(saltHex, record) {
   return crypto.createHash('sha256').update(Buffer.concat([Buffer.from(saltHex, 'hex'), Buffer.from(canonicalRecord(record), 'utf8')])).digest('hex');
 }
 
+/*
+ * Field sealing (docs/selective-disclosure.md, frozen as riskrouter-disclosable|1), identical to tools/records.mjs:
+ *   field salt   HMAC-SHA256(secret, "riskrouter-disclosable|1|" + name)
+ *   commitment   SHA-256(field salt || UTF-8(canonical({name: value})))
+ *   sealed       {"format": "riskrouter-disclosable|1", "kind": kind, "fields": {name: commitment}}
+ */
+export const DISCLOSABLE_FORMAT = 'riskrouter-disclosable|1';
+export const DISCLOSURE_BUNDLE_FORMAT = 'riskrouter-disclosure-bundle|1';
+export const fieldSalt = (secretHex, name) => crypto.createHmac('sha256', Buffer.from(secretHex, 'hex')).update(`${DISCLOSABLE_FORMAT}|${name}`, 'utf8').digest('hex');
+export const fieldCommitment = (saltHex, name, value) => crypto.createHash('sha256').update(Buffer.concat([Buffer.from(saltHex, 'hex'), Buffer.from(canonicalRecord({ [name]: value }), 'utf8')])).digest('hex');
+export function sealedRecord(record, secretHex) {
+  canonicalRecord(record);
+  const fields = {};
+  for (const name of Object.keys(record).sort()) fields[name] = fieldCommitment(fieldSalt(secretHex, name), name, record[name]);
+  return { format: DISCLOSABLE_FORMAT, ...(typeof record.kind === 'string' ? { kind: record.kind } : {}), fields };
+}
+
 /**
  * SHA-256 of a file, read as a stream, for a record that names a file it does
  * not contain: a call recording (mifid.call-recording), an invoice, a release.
@@ -142,7 +159,7 @@ function openJournal(file) {
       Object.assign(e, { chain_tag: l.chain_tag, chain_seq: l.chain_seq });
       if (!chains.has(l.chain_tag) || chains.get(l.chain_tag).seq < l.chain_seq) chains.set(l.chain_tag, { seq: l.chain_seq, digest: l.record_digest });
     }
-    if (l.type === 'pending') Object.assign(e, { state: e.state || 'pending', kind: l.kind, salt_hex: l.salt_hex, record: l.record, at: l.at });
+    if (l.type === 'pending') Object.assign(e, { state: e.state || 'pending', kind: l.kind, salt_hex: l.salt_hex, record: l.record, at: l.at, ...(l.seal ? { seal: l.seal } : {}) });
     else if (l.type === 'recorded') Object.assign(e, { state: 'recorded', leaf_index: l.leaf_index, created_at: l.created_at });
     else if (l.type === 'refused') Object.assign(e, { state: 'refused', code: l.code, reason: l.reason });
     entries.set(l.record_digest, e);
@@ -175,7 +192,7 @@ function openJournal(file) {
  * before, every record still giving the digest it was journalled under, and every checkpoint
  * sealed in the log naming a line this journal still has. Lines of { ok }, { failed }, { skipped }.
  */
-export function verifyJournal(input, { checkpoints: receipts = [] } = {}) {
+export function verifyJournal(input, { checkpoints: receipts = [], disclosureSecret = null } = {}) {
   const text = input.includes('\n') || input.startsWith('{') ? input : fs.readFileSync(input, 'utf8');
   const out = [];
   const fail = (m) => { out.push({ failed: m }); return { lines: out }; };
@@ -208,7 +225,8 @@ export function verifyJournal(input, { checkpoints: receipts = [] } = {}) {
       if (!hasRecord && !hasSalt) { erased++; continue; }
       if (hasRecord !== hasSalt) return fail(`line ${i + 1} keeps a record without its salt, or a salt without its record`);
       let d;
-      try { d = recordDigest(l.salt_hex, l.record); } catch (e) { return fail(`line ${i + 1}: ${e.message}`); }
+      if (l.seal === 'fields' && !disclosureSecret) return fail(`line ${i + 1} is field-sealed: give the disclosure secret to check it`);
+      try { d = recordDigest(l.salt_hex, l.seal === 'fields' ? sealedRecord(l.record, disclosureSecret) : l.record); } catch (e) { return fail(`line ${i + 1}: ${e.message}`); }
       if (d !== l.record_digest) return fail(`line ${i + 1}: the record no longer gives the digest it was journalled under; it was changed`);
     } else if (l.type === 'recorded' || l.type === 'refused') {
       if (!pendingAt.has(l.record_digest)) return fail(`line ${i + 1} reports an outcome for a record no earlier line journals`);
@@ -287,6 +305,7 @@ export function createRecorder({
   chain: defaultChain = null,
   checkpointEvery = 0,
   saltSecret = process.env.RISKROUTER_SALT_SECRET || null,
+  disclosureSecret = process.env.RISKROUTER_DISCLOSURE_SECRET || null,
   fetchImpl = globalThis.fetch,
   onError = (e) => console.error(`riskrouter-recorder: ${e.message}`)
 } = {}) {
@@ -362,6 +381,7 @@ export function createRecorder({
   }
 
   if (saltSecret !== null && !/^(?:[0-9a-f]{2}){16,64}$/.test(saltSecret)) throw new Error('saltSecret is 16 to 64 bytes written as lowercase hex');
+  if (disclosureSecret !== null && !/^(?:[0-9a-f]{2}){16,64}$/.test(disclosureSecret)) throw new Error('disclosureSecret is 16 to 64 bytes written as lowercase hex');
   if (chainSecret !== null && !/^(?:[0-9a-f]{2}){16,64}$/.test(chainSecret)) throw new Error('chainSecret is 16 to 64 bytes written as lowercase hex');
   const tagOf = (name) => crypto.createHmac('sha256', Buffer.from(chainSecret, 'hex')).update(`riskrouter-chain-tag|1|${name}`, 'utf8').digest('hex');
 
@@ -390,13 +410,15 @@ export function createRecorder({
       const salt_hex = saltSecret
         ? crypto.createHmac('sha256', Buffer.from(saltSecret, 'hex')).update('riskrouter-salt|1|' + canonicalRecord(record), 'utf8').digest().subarray(0, 16).toString('hex')
         : crypto.randomBytes(16).toString('hex');
-      const record_digest = recordDigest(salt_hex, record);
+      // With a disclosure secret, what is sealed is the field-committed record, so any field can be shown alone later.
+      const record_digest = recordDigest(salt_hex, disclosureSecret ? sealedRecord(record, disclosureSecret) : record);
       if (j.entries.has(record_digest)) throw new RecordError('this exact record is already journalled: with a salt secret, identical records give identical digests, so give each a record_id');
       // A copy: what the caller changes afterwards is not what was digested.
       record = JSON.parse(canonicalRecord(record));
       const chained = link ? { chain_tag: link.chain_tag, chain_seq: link.chain_seq } : {};
-      j.append({ type: 'pending', record_digest, kind: k, salt_hex, record, ...chained });
-      j.entries.set(record_digest, { state: 'pending', kind: k, salt_hex, record, ...chained });
+      const seal = disclosureSecret ? { seal: 'fields' } : {};
+      j.append({ type: 'pending', record_digest, kind: k, salt_hex, record, ...chained, ...seal });
+      j.entries.set(record_digest, { state: 'pending', kind: k, salt_hex, record, ...chained, ...seal });
       if (link) j.chains.set(link.chain_tag, { seq: link.chain_seq, digest: record_digest });
       return { record_digest, kind: k, salt_hex, ...chained };
     },
@@ -457,7 +479,23 @@ export function createRecorder({
       if (e.state !== 'recorded') throw new Error(`that record is ${e.state}, not recorded yet`);
       const r = await call('GET', `/api/v2/evidence/proof?leaf_index=${e.leaf_index}`);
       if (r.status !== 200) throw new Error(`the proof answered ${r.status}`);
-      return { format: BUNDLE_FORMAT, record: e.record, salt_hex: e.salt_hex, proof: r.body };
+      return { format: BUNDLE_FORMAT, record: e.seal === 'fields' ? sealedRecord(e.record, disclosureSecret) : e.record, salt_hex: e.salt_hex, proof: r.body };
+    },
+
+    /**
+     * A field-sealed record with only the named fields shown (riskrouter-disclosure-bundle|1); the others stay
+     * commitments. Needs the record to have been kept with this recorder's disclosureSecret.
+     */
+    async disclose(record_digest, names) {
+      const e = j.entries.get(record_digest);
+      if (!e) throw new Error('no such record in this journal');
+      if (e.seal !== 'fields' || !disclosureSecret) throw new Error('that record was not field-sealed: keep records with a disclosureSecret to show fields alone');
+      if (e.state !== 'recorded') throw new Error(`that record is ${e.state}, not recorded yet`);
+      const r = await call('GET', `/api/v2/evidence/proof?leaf_index=${e.leaf_index}`);
+      if (r.status !== 200) throw new Error(`the proof answered ${r.status}`);
+      const disclosed = {};
+      for (const n of names) if (n in e.record) disclosed[n] = { value: e.record[n], field_salt_hex: fieldSalt(disclosureSecret, n) };
+      return { format: DISCLOSURE_BUNDLE_FORMAT, record: sealedRecord(e.record, disclosureSecret), salt_hex: e.salt_hex, proof: r.body, disclosed };
     },
 
     /** Where one record stands, without the record or its salt. */
