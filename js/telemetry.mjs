@@ -12,8 +12,15 @@
  *   mavlink-tlog   MAVLink v1/v2 frames each preceded by an 8-byte big-endian microsecond time (a ground station's .tlog)
  *   mavlink        raw MAVLink v1/v2 frames, as on the wire
  *   ccsds          CCSDS Space Packets (CCSDS 133.0-B): 6-byte primary header, sequence count per APID
- * Streams are (system, component) for MAVLink and APID for CCSDS; sequences wrap at 256 and 16384. Frame checksums are
- * not checked (MAVLink's needs each message's definition); the digest fixes the bytes either way.
+ *   opcua          OPC UA binary chunks as one side sent them (IEC 62541-6 7.1: HEL, ACK, ERR, RHE, OPN, MSG, CLO), the
+ *                  sequence number per secure channel read from each OPN, MSG and CLO chunk
+ *   hsms           SECS/GEM messages over HSMS (SEMI E37): 4-byte length, 10-byte header; counted per message type
+ *                  (S<stream>F<function>, and each control type). HSMS carries no sequence number, so no gap is judged
+ * Streams are (system, component) for MAVLink, APID for CCSDS and the secure channel for OPC UA; sequences wrap at 256,
+ * 16384 and 2^32. Frame checksums are not checked (MAVLink's needs each message's definition); the digest fixes the bytes
+ * either way. An OPC UA channel secured with SignAndEncrypt encrypts its sequence numbers: seal such a channel's chunks
+ * for their digest, and read nothing into its gaps. The OPC UA and HSMS readers are written from the specifications;
+ * their test captures are built from the same layouts, not yet taken from a reference implementation.
  *
  * Only the record's salted digest reaches the log; the telemetry never leaves your archive.
  * Apache-2.0, like the rest of recorders/.
@@ -23,7 +30,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const KIND = 'telemetry.segment';
-export const PROTOCOLS = ['mavlink-tlog', 'mavlink', 'ccsds'];
+export const PROTOCOLS = ['mavlink-tlog', 'mavlink', 'ccsds', 'opcua', 'hsms'];
 
 function mavlinkFrames(buf, tlog) {
   const frames = [];
@@ -62,15 +69,61 @@ function ccsdsPackets(buf) {
   return { frames, junk: buf.length - o, wrap: 16384 };
 }
 
+const OPCUA_TYPES = new Set(['HEL', 'ACK', 'ERR', 'RHE', 'OPN', 'MSG', 'CLO']);
+
+/** OPC UA binary chunks (IEC 62541-6 7.1). Secure-channel chunks carry a sequence number; the rest are control. */
+function opcuaChunks(buf) {
+  const frames = [];
+  let o = 0;
+  while (o + 8 <= buf.length) {
+    const type = buf.toString('latin1', o, o + 3), chunk = buf.toString('latin1', o + 3, o + 4), size = buf.readUInt32LE(o + 4);
+    if (!OPCUA_TYPES.has(type) || !'FCA'.includes(chunk) || size < 8) throw new Error(`no OPC UA chunk at byte ${o}`);
+    if (o + size > buf.length) break;
+    if (type === 'OPN' || type === 'MSG' || type === 'CLO') {
+      const channel = buf.readUInt32LE(o + 8);
+      let at = o + 12;
+      if (type === 'OPN') {
+        // Asymmetric security header: SecurityPolicyUri (String), SenderCertificate, ReceiverCertificateThumbprint (ByteStrings).
+        for (let k = 0; k < 3; k++) { const n = buf.readInt32LE(at); at += 4 + Math.max(0, n); }
+      } else at += 4;   // TokenId
+      if (at + 8 > o + size) throw new Error(`an OPC UA ${type} chunk at byte ${o} is too short for its sequence header`);
+      frames.push({ stream: `channel:${channel}`, seq: buf.readUInt32LE(at), msgid: type, time: null });
+    } else frames.push({ stream: `control:${type}`, seq: null, msgid: type, time: null });
+    o += size;
+  }
+  return { frames, junk: buf.length - o, wrap: 2 ** 32 };
+}
+
+const HSMS_CONTROL = { 1: 'select.req', 2: 'select.rsp', 3: 'deselect.req', 4: 'deselect.rsp', 5: 'linktest.req', 6: 'linktest.rsp', 7: 'reject.req', 9: 'separate.req' };
+
+/** HSMS messages (SEMI E37): counted per message type; the system bytes are kept as first and last, not judged for gaps. */
+function hsmsMessages(buf) {
+  const frames = [];
+  let o = 0;
+  while (o + 14 <= buf.length) {
+    const len = buf.readUInt32BE(o);
+    if (len < 10) throw new Error(`no HSMS message at byte ${o}`);
+    if (o + 4 + len > buf.length) break;
+    const h = o + 4, ptype = buf[h + 4], stype = buf[h + 5], system = buf.readUInt32BE(h + 6);
+    if (ptype !== 0) throw new Error(`an HSMS message at byte ${o} is not SECS-II (PType ${ptype})`);
+    const stream = stype === 0 ? `S${buf[h + 2] & 0x7f}F${buf[h + 3]}` : `control:${HSMS_CONTROL[stype] || `stype-${stype}`}`;
+    frames.push({ stream, seq: system, msgid: stream, time: null });
+    o += 4 + len;
+  }
+  return { frames, junk: buf.length - o, wrap: null };
+}
+
 /** What a segment holds: frames per stream, first and last sequence numbers, gaps by sequence number. */
 export function inspectSegment(bytes, protocol) {
   if (!PROTOCOLS.includes(protocol)) throw new Error(`protocol is one of ${PROTOCOLS.join(', ')}`);
   const buf = Buffer.from(bytes);
-  const { frames, junk, wrap } = protocol === 'ccsds' ? ccsdsPackets(buf) : mavlinkFrames(buf, protocol === 'mavlink-tlog');
+  const { frames, junk, wrap } = protocol === 'ccsds' ? ccsdsPackets(buf) : protocol === 'opcua' ? opcuaChunks(buf)
+    : protocol === 'hsms' ? hsmsMessages(buf) : mavlinkFrames(buf, protocol === 'mavlink-tlog');
   const streams = new Map();
   for (const f of frames) {
     const s = streams.get(f.stream) || { stream: f.stream, frames: 0, first_seq: f.seq, last_seq: f.seq, missing: 0 };
-    if (s.frames) s.missing += (f.seq - s.last_seq - 1 + wrap) % wrap;
+    // Gaps only where the protocol numbers its frames: not HSMS, and not OPC UA's control messages.
+    if (s.frames && wrap && f.seq !== null) s.missing += Number((BigInt(f.seq) - BigInt(s.last_seq) - 1n + BigInt(wrap)) % BigInt(wrap));
     s.frames++; s.last_seq = f.seq;
     streams.set(f.stream, s);
   }
@@ -98,7 +151,8 @@ export function segmentRecord(bytes, { protocol, sourceRef, segmentRef, recordId
 export function sealSegment(recorder, bytes, { archive, ...o }) {
   const record = segmentRecord(bytes, o);
   fs.mkdirSync(archive, { recursive: true });
-  const file = path.join(archive, `${o.sourceRef.replace(/[^A-Za-z0-9._-]/g, '_')}-${o.segmentRef.replace(/[^A-Za-z0-9._-]/g, '_')}.${o.protocol === 'ccsds' ? 'ccsds' : 'tlog'}`);
+  const ext = { ccsds: 'ccsds', opcua: 'uabin', hsms: 'hsms' }[o.protocol] || 'tlog';
+  const file = path.join(archive, `${o.sourceRef.replace(/[^A-Za-z0-9._-]/g, '_')}-${o.segmentRef.replace(/[^A-Za-z0-9._-]/g, '_')}.${ext}`);
   fs.writeFileSync(file, Buffer.from(bytes), { flag: 'wx', mode: 0o440 });
   return { file, record, kept: recorder.record(record, { kind: KIND }) };
 }

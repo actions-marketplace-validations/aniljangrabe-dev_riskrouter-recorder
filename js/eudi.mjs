@@ -13,12 +13,26 @@
  * NAMES of the claims disclosed and the result. Never a claim's value: the person's data stays in the verifier's own
  * records, under its own retention, and only the record's salted digest reaches the log (rule 15).
  *
- * It does not decide whether an issuer is trustworthy (that is the EU trusted lists' and the checker's), check status
- * lists for revocation, or support algorithms other than ES256.
+ * Status (5 December 2026). A credential carrying status.status_list { idx, uri } is checked against that list: the
+ * Token Status List (IETF OAuth, draft-ietf-oauth-status-list), a JWT of typ statuslist+jwt whose status_list holds
+ * `bits` per credential, zlib-compressed, base64url. checkStatus() verifies the list's ES256 signature with a key the
+ * checker trusts, that its sub is the uri, that it is current (exp, or iat + ttl, or a maximum age the checker sets),
+ * and reads the credential's entry: 0 valid, 1 invalid (revoked), 2 suspended. The checker fetches the list itself.
+ * statusRecord() seals the fact of the check (`identity.status-check`): the list's digest, when it was issued and the
+ * result; never the index, which would single out the credential.
+ *
+ * Issuer trust (5 December 2026). With trustAnchors, a presentation whose issuer JWT carries an x5c chain is checked
+ * against them: the issuer's signature by the first certificate, each certificate signed by the next, the last by an
+ * anchor, all valid at the time asked, and the issuer (iss) named in the first certificate's subject alternative names.
+ * Which anchors to trust (the EU trusted lists, a national list, a sector's) stays the checker's decision.
+ *
+ * It does not decide whether an issuer is trustworthy, check a list it was not given, or support algorithms other than
+ * ES256.
  *
  * No dependencies. Apache-2.0, like the rest of recorders/.
  */
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
 const b64u = (s) => Buffer.from(String(s), 'base64url');
 const sha = (s) => crypto.createHash('sha256').update(s, 'ascii').digest('base64url');
@@ -36,7 +50,83 @@ function verifyEs256(jwk, signingInput, sigB64u) {
  * Check a presentation. issuerKeys: the issuer JWKs the checker trusts; nonce and aud: what this verifier asked for.
  * Returns { ok, reason?, issuer, vct, claims (the disclosed values, for the verifier's own use), disclosed (names) }.
  */
-export function verifyPresentation(presentation, { issuerKeys, nonce, aud, now = new Date(), maxAgeSeconds = 300, types = ['dc+sd-jwt', 'vc+sd-jwt'] }) {
+/**
+ * The issuer's x5c chain against anchors the checker trusts. Returns { ok, jwk, subject } or { ok: false, reason }.
+ * The first certificate must name iss (an https URL's host, or the URL itself) among its subject alternative names.
+ */
+export function issuerFromChain(header, iss, { trustAnchors, now = new Date() }) {
+  const x5c = Array.isArray(header?.x5c) ? header.x5c : [];
+  if (!x5c.length) return { ok: false, reason: 'the issuer JWT carries no x5c chain' };
+  let certs;
+  try { certs = x5c.map((d) => new crypto.X509Certificate(Buffer.from(String(d), 'base64'))); } catch { return { ok: false, reason: 'a certificate in x5c does not parse' }; }
+  const anchors = (Array.isArray(trustAnchors) ? trustAnchors : [trustAnchors]).flatMap((a) => (a instanceof crypto.X509Certificate ? [a]
+    : String(a || '').match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)?.map((p) => new crypto.X509Certificate(p)) || []));
+  if (!anchors.length) return { ok: false, reason: 'no trust anchors supplied' };
+  const t = new Date(now).getTime();
+  for (const [i, c] of certs.entries()) {
+    if (t < Date.parse(c.validFrom) || t > Date.parse(c.validTo)) return { ok: false, reason: `certificate ${i} is not valid at ${new Date(t).toISOString()}` };
+    const next = certs[i + 1];
+    if (next && !(c.checkIssued(next) && c.verify(next.publicKey))) return { ok: false, reason: `certificate ${i} is not signed by the next in x5c` };
+  }
+  const last = certs.at(-1);
+  const anchor = anchors.find((a) => a.fingerprint256 === last.fingerprint256) || anchors.find((a) => last.checkIssued(a) && last.verify(a.publicKey));
+  if (!anchor) return { ok: false, reason: 'the x5c chain ends at no trust anchor supplied' };
+  if (t < Date.parse(anchor.validFrom) || t > Date.parse(anchor.validTo)) return { ok: false, reason: 'the trust anchor is not valid at the time asked' };
+  const san = String(certs[0].subjectAltName || '');
+  let host = null;
+  try { host = new URL(String(iss)).host; } catch { /* iss is not a URL */ }
+  const names = san.split(/,\s*/).map((n) => n.replace(/^(DNS|URI):/, ''));
+  if (!names.includes(String(iss)) && !(host && names.includes(host))) return { ok: false, reason: `the issuer ${iss} is not named in the certificate (${san || 'no subject alternative names'})` };
+  const jwk = certs[0].publicKey.export({ format: 'jwk' });
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256') return { ok: false, reason: 'the issuer certificate\'s key is not P-256' };
+  return { ok: true, jwk, subject: certs[0].subject.replace(/\n/g, ', '), anchor: anchor.subject.split('\n').find((l) => l.startsWith('CN=')) || anchor.subject };
+}
+
+export const STATUS = { 0: 'valid', 1: 'invalid', 2: 'suspended' };
+
+/**
+ * A credential's entry in a Token Status List. ref: the credential's status.status_list ({ idx, uri }). token: the
+ * status list JWT the checker fetched from uri. keys: the JWKs the checker trusts to sign it (often the issuer's).
+ * maxAgeSeconds: how old a list without exp or ttl may be. Returns { ok, status, value, list_digest, iat } or { ok: false, reason }.
+ */
+export function checkStatus(ref, token, { keys, now = new Date(), maxAgeSeconds = 86400 }) {
+  const bad = (reason) => ({ ok: false, reason });
+  if (!ref || !Number.isSafeInteger(ref.idx) || ref.idx < 0 || typeof ref.uri !== 'string') return bad('the credential carries no status.status_list { idx, uri }');
+  const [h64, p64, s64, extra] = String(token || '').split('.');
+  if (!s64 || extra !== undefined) return bad('the status list is not a JWS');
+  let h, p;
+  try { h = json(h64); p = json(p64); } catch { return bad('the status list is not JSON'); }
+  if (h.typ !== 'statuslist+jwt' || h.alg !== 'ES256') return bad('the status list is not an ES256 statuslist+jwt');
+  const usable = (keys || []).filter((k) => !h.kid || !k.kid || k.kid === h.kid);
+  if (!usable.some((k) => verifyEs256(k, `${h64}.${p64}`, s64))) return bad('the status list\'s signature does not verify with a key you trust');
+  if (p.sub !== ref.uri) return bad(`the status list is for ${p.sub}, not ${ref.uri}`);
+  const t = Math.floor(new Date(now).getTime() / 1000);
+  if (typeof p.iat !== 'number' || p.iat > t + 60) return bad('the status list has no issue time, or one in the future');
+  if (p.exp !== undefined && t >= p.exp) return bad('the status list has expired');
+  if (p.exp === undefined && t - p.iat > (Number.isSafeInteger(p.ttl) ? p.ttl : maxAgeSeconds)) return bad('the status list is older than it may be used (ttl, or the maximum age you set)');
+  const bits = p.status_list?.bits;
+  if (![1, 2, 4, 8].includes(bits) || typeof p.status_list?.lst !== 'string') return bad('status_list is not { bits: 1, 2, 4 or 8, lst }');
+  let list;
+  try { list = zlib.inflateSync(b64u(p.status_list.lst)); } catch { return bad('lst is not zlib-compressed bytes'); }
+  const at = ref.idx * bits;
+  if (at + bits > list.length * 8) return bad(`index ${ref.idx} is past the end of the list`);
+  const value = (list[Math.floor(at / 8)] >> (at % 8)) & ((1 << bits) - 1);
+  return { ok: true, status: STATUS[value] ?? `application-specific (${value})`, value, iat: p.iat,
+    list_digest: crypto.createHash('sha256').update(String(token), 'utf8').digest('hex') };
+}
+
+/** The record to seal for a status check: the list's digest, when it was issued and the result; never the index. */
+export function statusRecord(presentation, status, { verifierRef, checkedAt = new Date(), recordId }) {
+  if (!status.ok) throw new Error('only a completed status check is sealed');
+  const iso = (d) => new Date(d).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return {
+    kind: 'identity.status-check', record_id: recordId || `status-${crypto.randomUUID()}`, verifier_ref: verifierRef,
+    presentation_digest: crypto.createHash('sha256').update(String(presentation), 'utf8').digest('hex'),
+    status_list_digest: status.list_digest, status_list_issued_at: iso(status.iat * 1000), result: status.status, checked_at: iso(checkedAt)
+  };
+}
+
+export function verifyPresentation(presentation, { issuerKeys = [], trustAnchors = null, nonce, aud, now = new Date(), maxAgeSeconds = 300, types = ['dc+sd-jwt', 'vc+sd-jwt'] }) {
   const bad = (reason) => ({ ok: false, reason });
   const parts = String(presentation).split('~');
   if (parts.length < 2) return bad('not an SD-JWT (no ~)');
@@ -49,7 +139,13 @@ export function verifyPresentation(presentation, { issuerKeys, nonce, aud, now =
   try { header = json(h64); payload = json(p64); } catch { return bad('the issuer-signed part is not JSON'); }
   if (header.alg !== 'ES256') return bad(`alg ${header.alg} is not ES256`);
   if (types && !types.includes(header.typ)) return bad(`typ ${header.typ} is not one of ${types.join(', ')}`);
-  const keys = (issuerKeys || []).filter((k) => !header.kid || !k.kid || k.kid === header.kid);
+  let keys = (issuerKeys || []).filter((k) => !header.kid || !k.kid || k.kid === header.kid);
+  let chain = null;
+  if (trustAnchors) {
+    chain = issuerFromChain(header, payload.iss, { trustAnchors, now });
+    if (!chain.ok) return bad(`issuer trust: ${chain.reason}`);
+    keys = [chain.jwk];
+  }
   if (!keys.some((k) => verifyEs256(k, `${h64}.${p64}`, s64))) return bad('the issuer\'s signature does not verify with a key you trust');
   const t = Math.floor(new Date(now).getTime() / 1000);
   if (payload.exp !== undefined && t >= payload.exp) return bad('the credential has expired');
@@ -121,7 +217,8 @@ export function verifyPresentation(presentation, { issuerKeys, nonce, aud, now =
   if (kp.aud !== aud) return bad('the presentation was made for another verifier (aud)');
   if (kp.nonce !== nonce) return bad('the presentation answers another request (nonce)');
   if (typeof kp.iat !== 'number' || Math.abs(t - kp.iat) > maxAgeSeconds) return bad('the key-binding JWT is not recent');
-  return { ok: true, issuer: payload.iss, vct: payload.vct ?? null, claims, disclosed: disclosed.sort() };
+  return { ok: true, issuer: payload.iss, vct: payload.vct ?? null, claims, disclosed: disclosed.sort(),
+    status_ref: payload.status?.status_list ?? null, ...(chain ? { issuer_chain: { subject: chain.subject, anchor: chain.anchor } } : {}) };
 }
 
 /** The record to seal: the fact of the check, never a claim's value. */
