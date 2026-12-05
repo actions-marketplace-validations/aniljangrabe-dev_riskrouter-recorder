@@ -11,8 +11,8 @@
  * a JUMBF superbox labelled "c2pa" (continuation segments repeat the box header, which is dropped); in a PNG, the
  * caBX chunk; or a sidecar .c2pa file, which is the store itself.
  *
- * It does not validate the manifest: its signature, certificate chain and assertions are C2PA's to check (c2patool,
- * the C2PA SDKs). It fixes when the file and the manifest existed, not that the manifest is true.
+ * It fixes when the file and the manifest existed, not that the manifest is true. The manifest's signature, certificate
+ * chain, assertions and binding to the file are checked by c2pa-verify.mjs, beside this file.
  *
  *   node c2pa.mjs inspect image.jpg
  *   RISKROUTER_API_KEY=... node c2pa.mjs seal image.jpg --system-ref image-studio [--sidecar image.c2pa]
@@ -118,7 +118,7 @@ export function checkCredential(record, { bytes, sidecar = null }) {
   else lines.push(sha256(found.store) === record.marking_digest
     ? { ok: `its C2PA manifest store (${found.manifests.length} manifest${found.manifests.length === 1 ? '' : 's'}) is the one sealed` }
     : { failed: 'its C2PA manifest store is not the one sealed: replaced or re-signed since' });
-  lines.push({ skipped: 'the manifest\'s signature, certificates and assertions: check them with a C2PA validator (c2patool)' });
+  lines.push({ skipped: 'the manifest\'s signature, certificates and assertions: check them with c2pa-verify.mjs, beside this file, or c2patool' });
   return lines;
 }
 
