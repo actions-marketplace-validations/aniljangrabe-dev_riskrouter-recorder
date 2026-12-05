@@ -464,6 +464,19 @@ export function createRecorder({
       return { format: 'riskrouter-completeness-bundle|1', chain: pages, records };
     },
 
+    /**
+     * The same, without showing where or when each record sits in the log: the log's blind statement of the chain and
+     * every record in it (riskrouter-blind-completeness|1; docs/completeness.md, "Without positions").
+     */
+    async blindCompleteness(name = defaultChain) {
+      const tag = recorder.chainTag(name);
+      const r = await call('GET', `/api/v2/evidence/chain?chain_tag=${tag}&blind=1`);
+      if (r.status !== 200) throw new Error(`the blind chain statement answered ${r.status}`);
+      const { ok: _ok, how_to_verify: _how, ...statement } = r.body;
+      const records = [...j.entries.values()].filter((e) => e.chain_tag === tag).map((e) => ({ record: e.record, salt_hex: e.salt_hex }));
+      return { format: 'riskrouter-blind-completeness|1', statement, records };
+    },
+
     /** Send every pending digest. Never throws: a failure leaves entries pending and is returned. */
     async flush() {
       if (flushing) return flushing;
