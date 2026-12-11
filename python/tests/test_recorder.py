@@ -63,7 +63,8 @@ class LocalOnly(unittest.TestCase):
         self.assertEqual(r.flush(), {"sent": 0, "local_only": True, "pending": 1})
         r.close()
         got = lines(path)
-        self.assertEqual(got[0], {"format": JOURNAL_FORMAT})
+        self.assertEqual(got[0]["format"], JOURNAL_FORMAT)
+        self.assertEqual([l["n"] for l in got], [0, 1])
         self.assertEqual(got[1]["type"], "pending")
         self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
 

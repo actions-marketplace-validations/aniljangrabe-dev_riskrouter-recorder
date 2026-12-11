@@ -13,7 +13,19 @@
     "./seal-release": "./seal-release.mjs",
     "./folderseal": "./folderseal.mjs",
     "./dbseal": "./dbseal.mjs",
-    "./inspector": "./inspector.mjs"
+    "./inspector": "./inspector.mjs",
+    "./inference": "./inference.mjs",
+    "./delegation": "./delegation.mjs",
+    "./journal": "./journal.mjs",
+    "./shamir": "./shamir.mjs",
+    "./gate": "./gate.mjs",
+    "./c2pa": "./c2pa.mjs",
+    "./tpm": "./tpm.mjs",
+    "./escrow": "./escrow.mjs",
+    "./parametric": "./parametric.mjs",
+    "./eudi": "./eudi.mjs",
+    "./telemetry": "./telemetry.mjs",
+    "./gpu": "./gpu.mjs"
   },
   "bin": {
     "riskrouter-recorder-mcp": "mcp-server.mjs",
@@ -22,10 +34,26 @@
     "riskrouter-seal-release": "seal-release.mjs",
     "riskrouter-folderseal": "folderseal.mjs",
     "riskrouter-dbseal": "dbseal.mjs",
-    "riskrouter-inspector": "inspector.mjs"
+    "riskrouter-inspector": "inspector.mjs",
+    "riskrouter-inference": "inference.mjs",
+    "riskrouter-journal": "journal.mjs",
+    "riskrouter-shamir": "shamir.mjs",
+    "riskrouter-c2pa": "c2pa.mjs",
+    "riskrouter-tpm": "tpm.mjs",
+    "riskrouter-telemetry": "telemetry.mjs"
   },
   "files": [
     "recorder.mjs",
+    "journal.mjs",
+    "shamir.mjs",
+    "gate.mjs",
+    "c2pa.mjs",
+    "tpm.mjs",
+    "parametric.mjs",
+    "eudi.mjs",
+    "telemetry.mjs",
+    "gpu.mjs",
+    "escrow.mjs",
     "agents.mjs",
     "mcp-server.mjs",
     "logseal.mjs",
@@ -36,7 +64,9 @@
     "inspector.mjs",
     "dossier.mjs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "inference.mjs",
+    "delegation.mjs"
   ],
   "engines": {
     "node": ">=20"

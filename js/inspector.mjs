@@ -22,6 +22,12 @@
  * `evidence.export` record, so the handover is itself evidence of what was
  * handed over and when.
  *
+ * Checked before anything is written: the journal's own chain (a journal changed behind the recorder's back is
+ * not exported), and each chain named, position by position against the log's signed statement of it. A chain
+ * with a position the journal cannot show (an erased record, a lost line) stops the export, unless
+ * --allow-incomplete is passed; the file then says which positions are missing, in MANIFEST.json and index.html,
+ * and `verify` reports it. MANIFEST.json also records the journal's id, head and sealed checkpoints.
+ *
  * It holds your records and their salts: hand it only to whom you would show
  * the records. Written to a new folder, never into one that exists.
  * No dependencies. Apache-2.0, like the rest of recorders/.
@@ -30,7 +36,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createRecorder, recordDigest, KIND as KIND_PATTERN } from './recorder.mjs';
+import { createRecorder, recordDigest, verifyJournal, KIND as KIND_PATTERN } from './recorder.mjs';
 import { packCoverage, dossierHtml } from './dossier.mjs';
 
 export const FORMAT = 'riskrouter-inspector-file|1';
@@ -52,6 +58,27 @@ function journalRecorded(journal) {
     byDigest.set(l.record_digest, e);
   }
   return [...byDigest.values()];
+}
+
+/**
+ * Whether a completeness bundle holds every record the log lists in its chain: for each position from 1 to the
+ * statement's length, a record whose salt and content give the digest the log sealed there. The statement's own
+ * signatures are the verifiers' to check; this is the export's half, so a file that is not complete says so.
+ */
+export function chainCoverage(bundle) {
+  const pages = Array.isArray(bundle?.chain) ? bundle.chain : [];
+  const length = Number(pages[0]?.length ?? 0);
+  const links = new Map();
+  for (const pg of pages) for (const l of pg.links || []) links.set(l.chain_seq, l);
+  const byDigest = new Map();
+  for (const r of bundle?.records || []) { try { byDigest.set(recordDigest(r.salt_hex, r.record), r.record); } catch { /* not a record */ } }
+  const missing = [];
+  for (let seq = 1; seq <= length; seq++) {
+    const link = links.get(seq);
+    const rec = link && byDigest.get(link.record_digest);
+    if (!rec || rec.chain_seq !== seq) missing.push(seq);
+  }
+  return { length, shown: length - missing.length, missing, complete: missing.length === 0 };
 }
 
 /** What a reader sees first about a record: its own reference, or the file or row it is about. */
@@ -85,7 +112,7 @@ code{font-family:ui-monospace,monospace}.lede{color:#444}</style></head>
 public log as a salted SHA-256 digest; the record itself never left its holder. This page runs no script and makes no request.</p>
 <h2>How to check it</h2>
 ${HOW.map((l) => `<p>${esc(l)}</p>`).join('\n')}
-${chains.length ? `<h2>Completeness</h2>\n<ul>${chains.map((c) => `<li><a href="${esc(c.file)}">${esc(c.name)}</a>: ${esc(c.records)} record(s) in the chain</li>`).join('')}</ul>` : ''}
+${chains.length ? `<h2>Completeness</h2>\n<ul>${chains.map((c) => `<li><a href="${esc(c.file)}">${esc(c.name)}</a>: ${c.complete ? `complete, all ${esc(c.length)} record(s) the log lists in the chain are here` : `<strong>not complete</strong>: ${esc(c.missing.length)} of ${esc(c.length)} position(s) the log lists are not here (${esc(c.missing.slice(0, 20).join(', '))}${c.missing.length > 20 ? ', …' : ''})`}</li>`).join('')}</ul>` : ''}
 <h2>Records</h2>
 <table><thead><tr><th>Entry</th><th>Sealed at</th><th>Kind</th><th>About</th><th>Digest</th><th>Explained</th><th>Receipt</th></tr></thead>
 <tbody>
@@ -104,23 +131,39 @@ ${tr}
  * @param {string} [o.to]       YYYY-MM-DD, the last day sealed
  * @param {string[]} [o.kinds]  only records of these kinds
  * @param {string[]} [o.chains] completeness chains to include, by name (needs the recorder's chainSecret)
+ * @param {boolean} [o.allowIncomplete] export even when a chain has positions the journal cannot show (the file then says so)
  * @param {string} [o.packsDir] read regime packs from this folder (<id>.json) instead of fetching them from packsBase
  * @param {string} [o.packsBase] where packs are published (default https://riskrouter.eu/packs)
  */
 export async function exportInspectorFile({ recorder, journal, out, from = null, to = null, kinds = [], chains = [], title = null, exportedBy = null,
   api = process.env.RISKROUTER_BASE || 'https://api.riskrouter.eu', fetchImpl = globalThis.fetch, now = () => new Date(),
-  packsDir = null, packsBase = 'https://riskrouter.eu/packs' }) {
+  packsDir = null, packsBase = 'https://riskrouter.eu/packs', allowIncomplete = false }) {
   if (from !== null && !DATE.test(from)) throw new Error('--from is YYYY-MM-DD');
   if (to !== null && !DATE.test(to)) throw new Error('--to is YYYY-MM-DD');
   for (const k of kinds) if (!KIND_PATTERN.test(k)) throw new Error(`${k} is not a kind`);
   if (exportedBy !== null && !REF.test(exportedBy)) throw new Error('--by is your own reference for the person, never a name');
   if (fs.existsSync(out)) throw new Error(`${out} exists: an inspector's file is written to a new folder`);
+  // The journal first: a file built from a journal changed behind the recorder's back would hand over that change.
+  const jv = verifyJournal(fs.readFileSync(journal, 'utf8'));
+  const jFailed = jv.lines.find((l) => l.failed);
+  if (jFailed) throw new Error(`the journal does not check (${jFailed.failed}); nothing exported`);
   const inPeriod = (t) => (!from || t.slice(0, 10) >= from) && (!to || t.slice(0, 10) <= to);
   const all = journalRecorded(journal).filter((e) => e.record && e.kind !== 'evidence.export' && (!kinds.length || kinds.includes(e.kind)));
   const waiting = all.filter((e) => e.state === 'pending');
   if (waiting.length) throw new Error(`${waiting.length} record(s) are not recorded in the log yet; run the recorder (flush) first`);
   const chosen = all.filter((e) => e.state === 'recorded' && inPeriod(e.created_at)).sort((a, b) => a.leaf_index - b.leaf_index);
   if (!chosen.length && !chains.length) throw new Error('no recorded record in that period');
+
+  // Every chain named is checked before anything is written: a gap stops the export unless asked for.
+  const checkedChains = [];
+  for (const name of chains) {
+    const bundle = await recorder.completeness(name);
+    const cov = chainCoverage(bundle);
+    if (!cov.complete && !allowIncomplete) {
+      throw new Error(`chain ${name}: the log lists ${cov.length} record(s), and ${cov.missing.length} of them (positions ${cov.missing.slice(0, 10).join(', ')}${cov.missing.length > 10 ? ', …' : ''}) are not in this journal; nothing exported (pass allowIncomplete to export a file that says so)`);
+    }
+    checkedChains.push({ name, bundle, cov });
+  }
 
   fs.mkdirSync(path.join(out, 'receipts'), { recursive: true });
   const files = [];
@@ -164,11 +207,10 @@ export async function exportInspectorFile({ recorder, journal, out, from = null,
     rows.push({ leaf_index: e.leaf_index, created_at: e.created_at, kind: e.kind, label: labelOf(e.record), record_digest: e.record_digest, receipt, dossier });
   }
   const chainRows = [];
-  for (const name of chains) {
-    const bundle = await recorder.completeness(name);
+  for (const { name, bundle, cov } of checkedChains) {
     const file = `completeness/${sha256(name).slice(0, 16)}.json`;
     keep(file, json({ ...bundle, chain_name: name }));
-    chainRows.push({ name, file, records: bundle.records.length });
+    chainRows.push({ name, file, records: bundle.records.length, length: cov.length, complete: cov.complete, missing: cov.missing });
   }
   const key = await fetchImpl(`${String(api).replace(/\/+$/, '')}/api/v1/ledger/pubkey`, { signal: AbortSignal.timeout(20000) });
   if (!key.ok) throw new Error(`the log's public key answered ${key.status}`);
@@ -181,7 +223,12 @@ export async function exportInspectorFile({ recorder, journal, out, from = null,
   keep('index.html', Buffer.from(indexHtml({ title: heading, period, rows, chains: chainRows, exportedAt })));
 
   const manifest = { format: FORMAT, title: heading, from, to, kinds, exported_at: exportedAt, ...(exportedBy ? { exported_by: exportedBy } : {}),
-    records: rows.length, chains: chainRows.map((c) => ({ name: c.name, file: c.file })), files };
+    records: rows.length, chains: chainRows.map((c) => ({ name: c.name, file: c.file, length: c.length, complete: c.complete, missing: c.missing })),
+    journal: jv.chained
+      ? { chained: true, journal_id: jv.head.journal_id, lines: jv.head.n + 1, head: jv.head.hash,
+        sealed_checkpoints: jv.checkpoints.filter((c) => c.leaf_index !== undefined).map((c) => ({ line: c.n, leaf_index: c.leaf_index })) }
+      : { chained: false },
+    files };
   const manifestBytes = json(manifest);
   fs.writeFileSync(path.join(out, 'MANIFEST.json'), manifestBytes, { flag: 'wx', mode: 0o440 });
   const sealed = recorder.record({ kind: 'evidence.export', record_id: `inspector-${exportedAt.replace(/[^0-9]/g, '').slice(0, 14)}`,
@@ -193,7 +240,7 @@ export async function exportInspectorFile({ recorder, journal, out, from = null,
     manifestReceipt = 'MANIFEST.riskrouter-receipt.json';
     fs.writeFileSync(path.join(out, manifestReceipt), json(await recorder.bundle(sealed.record_digest)), { flag: 'wx', mode: 0o440 });
   }
-  return { out, records: rows.length, chains: chainRows.length, manifest_record_digest: sealed.record_digest, manifest_receipt: manifestReceipt,
+  return { out, records: rows.length, chains: chainRows.length, complete: chainRows.every((c) => c.complete), manifest_record_digest: sealed.record_digest, manifest_receipt: manifestReceipt,
     error: manifestReceipt ? null : (flushed?.error || 'the manifest seal is not recorded yet') };
 }
 
@@ -215,6 +262,13 @@ export function verifyInspectorFile(dir) {
       const b = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (recordDigest(b.salt_hex, b.record) !== b.proof?.entry?.record_digest) problems.push(`${f.path}: its record and salt do not give the digest its proof names`);
     }
+  }
+  for (const c of manifest.chains || []) {
+    const file = path.join(dir, c.file);
+    if (!fs.existsSync(file)) continue;   // reported above
+    const cov = chainCoverage(JSON.parse(fs.readFileSync(file, 'utf8')));
+    if (c.complete !== false && !cov.complete) problems.push(`${c.file}: the manifest calls chain ${c.name} complete, and positions ${cov.missing.join(', ')} are not shown`);
+    if (c.complete === false) problems.push(`${c.file}: chain ${c.name} was exported knowingly incomplete: positions ${cov.missing.join(', ')} are not shown`);
   }
   const listed = new Set(manifest.files.map((f) => f.path));
   const walk = (rel) => fs.readdirSync(path.join(dir, rel), { withFileTypes: true }).flatMap((d) => {
@@ -244,7 +298,7 @@ async function main() {
     process.exit(r.ok ? 0 : 1);
   }
   if (!flag('--out') || !flag('--journal')) {
-    console.error('usage: riskrouter-inspector --journal <file> --out <new folder> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--kind k]... [--chain name]... [--title text] [--by <your ref>] [--packs <folder>]\n' +
+    console.error('usage: riskrouter-inspector --journal <file> --out <new folder> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--kind k]... [--chain name]... [--title text] [--by <your ref>] [--packs <folder>] [--allow-incomplete]\n' +
       '       riskrouter-inspector verify <folder>');
     process.exit(2);
   }
@@ -255,7 +309,8 @@ async function main() {
   const recorder = createRecorder({ journal: flag('--journal'), flushIntervalMs: 3_600_000 });
   try {
     const r = await exportInspectorFile({ recorder, journal: flag('--journal'), out: flag('--out'), from: flag('--from', null), to: flag('--to', null),
-      kinds: all('--kind'), chains: all('--chain'), title: flag('--title', null), exportedBy: flag('--by', null), packsDir: flag('--packs', null) });
+      kinds: all('--kind'), chains: all('--chain'), title: flag('--title', null), exportedBy: flag('--by', null), packsDir: flag('--packs', null),
+      allowIncomplete: args.includes('--allow-incomplete') });
     console.log(`wrote ${r.records} receipt(s) and ${r.chains} completeness statement(s) to ${r.out}; open ${path.join(r.out, 'index.html')}`);
     if (r.error) { console.error(`riskrouter-inspector: the manifest is written but not sealed yet (${r.error})`); process.exitCode = 1; }
   } finally {
